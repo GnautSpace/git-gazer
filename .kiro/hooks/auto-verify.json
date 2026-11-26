@@ -1,0 +1,19 @@
+{
+  "hooks": [
+    {
+      "name": "auto-verify-on-py-save",
+      "description": "Run pytest in quiet mode whenever a Python source file is saved.",
+      "event": "file_save",
+      "filters": {
+        "file_patterns": ["**/*.py"]
+      },
+      "action": {
+        "type": "command",
+        "command": "pytest -q",
+        "working_directory": "${workspaceRoot}",
+        "timeout_seconds": 120,
+        "on_failure": "warn"
+      }
+    }
+  ]
+}

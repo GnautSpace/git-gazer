@@ -1,0 +1,57 @@
+name: GitGazer README Update
+
+"on":
+  push:
+    branches:
+      - main
+
+# Prevent concurrent runs from stomping on each other.
+concurrency:
+  group: gitgazer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  update-readme:
+    name: Scan repo and update README diagram
+    runs-on: ubuntu-latest
+
+    # Skip commits made by bots or tagged [skip ci] at the job level.
+    # The commit-message check is also enforced in Python (ci_guard.should_skip),
+    # but this workflow-level guard avoids even checking out the repo.
+    if: |
+      !contains(github.event.head_commit.message, '[skip ci]') &&
+      !contains(github.event.head_commit.message, '[SKIP CI]') &&
+      !endsWith(github.actor, '[bot]')
+
+    steps:
+      - name: Checkout repository (full history for merge-commit diff)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Use the GITHUB_TOKEN so the push step can write back.
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install GitGazer
+        run: pip install -e .
+
+      - name: Run GitGazer scan
+        run: gitgazer scan . --write
+
+      - name: Commit and push README changes (if any)
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          if ! git diff --quiet README.md; then
+            git add README.md
+            git commit -m "chore: update README diagram [skip ci]"
+            git push
+          else
+            echo "README.md unchanged — nothing to commit."
+          fi

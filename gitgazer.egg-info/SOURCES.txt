@@ -1,0 +1,13 @@
+pyproject.toml
+gitgazer/__init__.py
+gitgazer/ci_guard.py
+gitgazer/mermaid.py
+gitgazer/models.py
+gitgazer/readme_patcher.py
+gitgazer/scanner.py
+gitgazer.egg-info/PKG-INFO
+gitgazer.egg-info/SOURCES.txt
+gitgazer.egg-info/dependency_links.txt
+gitgazer.egg-info/entry_points.txt
+gitgazer.egg-info/requires.txt
+gitgazer.egg-info/top_level.txt

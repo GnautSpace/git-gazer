@@ -1,0 +1,15 @@
+typer[all]<1,>=0.12
+fastapi<1,>=0.111
+uvicorn[standard]<1,>=0.29
+jinja2<4,>=3.1
+httpx<1,>=0.27
+pydantic<3,>=2
+python-dotenv<2,>=1
+
+[dev]
+pytest<9,>=8
+hypothesis<7,>=6
+pytest-cov<6,>=5
+black<25,>=24
+ruff<1,>=0.4
+anyio[trio]<5,>=4
