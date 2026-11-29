@@ -30,6 +30,7 @@ from gitgazer.mermaid import (
     build_diagram,
     validate_mermaid,
 )
+from gitgazer.models import RepoAnalysis
 from gitgazer.readme_patcher import END_MARKER, START_MARKER, patch_readme
 
 # ---------------------------------------------------------------------------
@@ -380,6 +381,70 @@ class TestBuildDiagram:
         validate_mermaid(diagram)
         assert "subgraph" in diagram
 
+    def test_group_classdefs_emitted(self) -> None:
+        """Color classDefs are emitted for each layer present in the diagram."""
+        diagram = build_diagram(
+            ["cli", "scanner", "models"],
+            module_groups={"cli": "entry", "scanner": "core", "models": "data"},
+        )
+        validate_mermaid(diagram)
+        assert "classDef entryLayer" in diagram
+        assert "classDef coreLayer" in diagram
+        assert "classDef dataLayer" in diagram
+        # Layers with no members should not appear.
+        assert "classDef otherLayer" not in diagram
+
+    def test_group_class_assignments_emitted(self) -> None:
+        """Every non-changed node gets a 'class <id> <layerClass>' statement."""
+        diagram = build_diagram(
+            ["cli", "scanner"],
+            module_groups={"cli": "entry", "scanner": "core"},
+        )
+        validate_mermaid(diagram)
+        assert "class cli entryLayer" in diagram
+        assert "class scanner coreLayer" in diagram
+
+    def test_changed_node_uses_changed_class(self) -> None:
+        """Changed nodes get the 'changed' class, not their layer class."""
+        diagram = build_diagram(
+            ["cli", "scanner"],
+            changed_files=["scanner/core.py"],
+            module_groups={"cli": "entry", "scanner": "core"},
+        )
+        validate_mermaid(diagram)
+        assert "classDef changed" in diagram
+        assert "class scanner changed" in diagram
+        # changed node should not also get the layer class.
+        assert "class scanner coreLayer" not in diagram
+
+    def test_classdefs_valid_with_validate_mermaid(self) -> None:
+        """validate_mermaid must accept diagrams that contain classDef statements."""
+        diagram = (
+            "flowchart LR\n"
+            '    A["node a"]\n'
+            "    classDef myClass fill:#f00,stroke:#c00,color:#fff\n"
+            "    class A myClass\n"
+        )
+        validate_mermaid(diagram)  # must not raise
+
+    def test_validate_mermaid_allows_style_lines(self) -> None:
+        """validate_mermaid must accept 'style' directives."""
+        diagram = 'flowchart LR\n    A["node"]\n    style A fill:#abc,stroke:#def\n'
+        validate_mermaid(diagram)  # must not raise
+
+    def test_all_groups_produce_distinct_classdefs(self) -> None:
+        """When all five layers are present, all five classDefs appear."""
+        modules = ["a", "b", "c", "d", "e"]
+        diagram = build_diagram(
+            modules,
+            module_groups={"a": "entry", "b": "core", "c": "ai", "d": "integration", "e": "data"},
+        )
+        validate_mermaid(diagram)
+        for cls in ("entryLayer", "coreLayer", "aiLayer", "integrationLayer", "dataLayer"):
+            assert f"classDef {cls}" in diagram
+        # 'other' not assigned → no otherLayer classDef
+        assert "classDef otherLayer" not in diagram
+
 
 class TestSlugify:
     """Unit tests for _slugify helper."""
@@ -469,9 +534,9 @@ def test_property_node_count_at_most_20(modules: list[str]) -> None:
         and "end" not in line.strip()
         and "-->" not in line
     ]
-    assert (
-        len(top_level_nodes) <= 20
-    ), f"Expected ≤20 top-level nodes, got {len(top_level_nodes)}: {diagram}"
+    assert len(top_level_nodes) <= 20, (
+        f"Expected ≤20 top-level nodes, got {len(top_level_nodes)}: {diagram}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -702,3 +767,578 @@ class TestCLI:
 
         assert result.exit_code == 0
         assert "up-to-date" in result.output.lower() or "updated" in result.output.lower()
+
+
+# ---------------------------------------------------------------------------
+# 8. README section template & key-file analysis
+# ---------------------------------------------------------------------------
+
+
+class TestReadmeSectionTemplate:
+    """Tests for the six-section developer README template."""
+
+    def _make_analysis_repo(self, tmp_path: Path) -> Path:
+        """Create a fake repo with substantive modules for a full analysis."""
+        (tmp_path / ".git").mkdir()
+        pkg = tmp_path / "myapp"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text('"""My application package."""\n', encoding="utf-8")
+        (pkg / "cli.py").write_text(
+            '"""Command-line interface."""\n\ndef run_cli():\n    """Run the CLI."""\n    pass\n',
+            encoding="utf-8",
+        )
+        (pkg / "storage.py").write_text(
+            "import redis\n\nclass UserStore:\n    pass\n\ndef save_user():\n    pass\n",
+            encoding="utf-8",
+        )
+        return tmp_path
+
+    def test_sections_present(self, tmp_path: Path) -> None:
+        from gitgazer.cli import _build_readme_section
+        from gitgazer.scanner import scan_repo
+
+        repo = self._make_analysis_repo(tmp_path)
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            analysis = scan_repo(repo)
+
+        section = _build_readme_section(analysis)
+
+        assert "## Overview" in section
+        assert "## Architecture" in section
+        assert "## Key Files & Responsibilities" in section
+        assert "## Tech Stack & Integrations" in section
+        assert "## Quickstart" in section
+        assert "## Latest Merge Update" in section
+
+    def test_overview_is_prose_not_repo_title(self, tmp_path: Path) -> None:
+        from gitgazer.cli import _build_readme_section
+        from gitgazer.scanner import scan_repo
+
+        repo = self._make_analysis_repo(tmp_path)
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            analysis = scan_repo(repo)
+
+        section = _build_readme_section(analysis)
+        overview = section.split("## Overview")[1].split("##")[0]
+        # The overview must not contain a standalone repo-name heading line
+        # (a line consisting solely of the repo directory name).
+        lines = [ln.strip() for ln in overview.splitlines() if ln.strip()]
+        repo_name = tmp_path.name
+        assert repo_name not in lines
+
+    def test_key_files_table_uses_files_not_folders(self, tmp_path: Path) -> None:
+        from gitgazer.cli import _build_readme_section
+        from gitgazer.scanner import scan_repo
+
+        repo = self._make_analysis_repo(tmp_path)
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            analysis = scan_repo(repo)
+
+        assert analysis.key_files, "key_files should be populated"
+        paths = [fi.path for fi in analysis.key_files]
+        # Entries must be file paths (with an extension), not bare folders.
+        assert all("." in p for p in paths)
+        # cli.py and storage.py should appear as key files.
+        assert any(p.endswith("cli.py") for p in paths)
+        assert any(p.endswith("storage.py") for p in paths)
+
+        section = _build_readme_section(analysis)
+        table = section.split("## Key Files & Responsibilities")[1].split("##")[0]
+        assert "cli.py" in table
+        assert "storage.py" in table
+
+    def test_real_newlines_not_literal_escape(self, tmp_path: Path) -> None:
+        from gitgazer.cli import _build_readme_section
+        from gitgazer.scanner import scan_repo
+
+        repo = self._make_analysis_repo(tmp_path)
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            analysis = scan_repo(repo)
+
+        section = _build_readme_section(analysis)
+        assert "\\n" not in section
+        assert "\n" in section
+
+    def test_mermaid_block_contains_classdefs(self, tmp_path: Path) -> None:
+        from gitgazer.cli import _build_readme_section
+        from gitgazer.scanner import scan_repo
+
+        repo = self._make_analysis_repo(tmp_path)
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            analysis = scan_repo(repo)
+
+        section = _build_readme_section(analysis)
+        assert "classDef" in section
+
+
+class TestFileInfo:
+    """Tests for the per-file analyzer (FileInfo model)."""
+
+    def test_private_symbols_filtered_by_scanner(self, tmp_path: Path) -> None:
+        """_extract_key_files filters private symbols at scan time."""
+        from unittest.mock import MagicMock, patch
+
+        (tmp_path / ".git").mkdir()
+        pkg = tmp_path / "mypkg"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "core.py").write_text(
+            "class Public:\n    pass\n\nclass _Private:\n    pass\n"
+            "def do_thing():\n    pass\n\ndef _hidden():\n    pass\n",
+            encoding="utf-8",
+        )
+
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            from gitgazer.scanner import scan_repo
+
+            analysis = scan_repo(tmp_path)
+
+        # key_files should only expose public symbols.
+        for fi in analysis.key_files:
+            assert all(not c.startswith("_") for c in fi.classes), (
+                f"Private class in {fi.path}: {fi.classes}"
+            )
+            assert all(not f.startswith("_") for f in fi.functions), (
+                f"Private function in {fi.path}: {fi.functions}"
+            )
+
+    def test_purpose_prefers_docstring(self) -> None:
+        from gitgazer.models import FileInfo
+
+        fi = FileInfo(path="mymod.py", docstring="Does the thing.", classes=["A"])
+        assert fi.purpose == "Does the thing."
+
+    def test_purpose_from_public_symbols(self) -> None:
+        from gitgazer.models import FileInfo
+
+        fi = FileInfo(
+            path="mymod.py",
+            classes=[],
+            functions=["fetch_live_nasa_climate", "render_charts"],
+        )
+        purpose = fi.purpose
+        assert "live NASA climate fetching" in purpose
+        assert "charts rendering" in purpose
+
+    def test_purpose_fallback(self) -> None:
+        from gitgazer.models import FileInfo
+
+        fi = FileInfo(path="mymod.py")
+        assert fi.purpose == "Supporting source file."
+
+
+# ---------------------------------------------------------------------------
+# 9. Five-layer classification
+# ---------------------------------------------------------------------------
+
+
+class TestFiveLayerClassification:
+    """Tests for the five-layer semantic classifier in scanner.py."""
+
+    def test_ai_layer_by_name(self) -> None:
+        from gitgazer.scanner import _classify_group_by_name
+
+        assert _classify_group_by_name("llm_client", set(), set()) == "ai"
+        assert _classify_group_by_name("prompts", set(), set()) == "ai"
+        assert _classify_group_by_name("embeddings", set(), set()) == "ai"
+        assert _classify_group_by_name("rag_pipeline", set(), set()) == "ai"
+        assert _classify_group_by_name("agent_core", set(), set()) == "ai"
+
+    def test_ai_layer_by_import(self) -> None:
+        from gitgazer.scanner import _classify_group_by_name
+
+        assert _classify_group_by_name("processor", {"openai"}, set()) == "ai"
+        assert _classify_group_by_name("processor", {"anthropic"}, set()) == "ai"
+        assert _classify_group_by_name("processor", {"transformers"}, set()) == "ai"
+
+    def test_integration_layer_by_name(self) -> None:
+        from gitgazer.scanner import _classify_group_by_name
+
+        assert _classify_group_by_name("stripe_client", set(), set()) == "integration"
+        assert _classify_group_by_name("paypal_gateway", set(), set()) == "integration"
+        assert _classify_group_by_name("webhook_handler", set(), set()) == "integration"
+        assert _classify_group_by_name("payment_service", set(), set()) == "integration"
+
+    def test_integration_layer_by_import(self) -> None:
+        from gitgazer.scanner import _classify_group_by_name
+
+        assert _classify_group_by_name("outbound", {"stripe"}, set()) == "integration"
+        assert _classify_group_by_name("outbound", {"twilio"}, set()) == "integration"
+
+    def test_data_layer_by_name(self) -> None:
+        from gitgazer.scanner import _classify_group_by_name
+
+        assert _classify_group_by_name("schemas", set(), set()) == "data"
+        assert _classify_group_by_name("user_repository", set(), set()) == "data"
+        assert _classify_group_by_name("cache_store", set(), set()) == "data"
+        assert _classify_group_by_name("migrations", set(), set()) == "data"
+        assert _classify_group_by_name("crud", set(), set()) == "data"
+
+    def test_entry_layer_by_name(self) -> None:
+        from gitgazer.scanner import _classify_group_by_name
+
+        assert _classify_group_by_name("cli", set(), set()) == "entry"
+        assert _classify_group_by_name("web", set(), set()) == "entry"
+        assert _classify_group_by_name("routes", set(), set()) == "entry"
+
+    def test_core_layer_fallback(self) -> None:
+        from gitgazer.scanner import _classify_group_by_name
+
+        assert _classify_group_by_name("scanner", set(), set()) == "core"
+        assert _classify_group_by_name("mermaid", set(), set()) == "core"
+
+    def test_tests_always_other(self) -> None:
+        from gitgazer.scanner import _classify_group_by_name
+
+        # Even with entry-looking imports, test modules stay in 'other'.
+        assert _classify_group_by_name("tests", {"fastapi"}, set()) == "other"
+        assert _classify_group_by_name("test_utils", set(), set()) == "other"
+
+    def test_ai_classdefs_emitted_in_diagram(self) -> None:
+        """When ai and integration layers are used, their classDefs appear."""
+        diagram = build_diagram(
+            ["cli", "agent", "stripe_client", "db"],
+            module_groups={
+                "cli": "entry",
+                "agent": "ai",
+                "stripe_client": "integration",
+                "db": "data",
+            },
+        )
+        validate_mermaid(diagram)
+        assert "classDef aiLayer" in diagram
+        assert "classDef integrationLayer" in diagram
+        assert "class agent aiLayer" in diagram
+        assert "class stripe_client integrationLayer" in diagram
+
+
+# ---------------------------------------------------------------------------
+# 10. Project name inference
+# ---------------------------------------------------------------------------
+
+
+class TestProjectNameInference:
+    """Tests for _infer_project_name and the Overview guard."""
+
+    def test_infer_name_from_pyproject(self, tmp_path: Path) -> None:
+        from gitgazer.scanner import _infer_project_name
+
+        (tmp_path / "pyproject.toml").write_text(
+            '[project]\nname = "my-cool-tool"\n', encoding="utf-8"
+        )
+        assert _infer_project_name(tmp_path, ["pyproject.toml"]) == "my-cool-tool"
+
+    def test_infer_name_from_package_json(self, tmp_path: Path) -> None:
+        from gitgazer.scanner import _infer_project_name
+
+        (tmp_path / "package.json").write_text('{"name": "my-frontend"}', encoding="utf-8")
+        assert _infer_project_name(tmp_path, ["package.json"]) == "my-frontend"
+
+    def test_infer_name_from_slug(self, tmp_path: Path) -> None:
+        from gitgazer.scanner import _infer_project_name
+
+        # Use a subdirectory with a meaningful name.
+        sub = tmp_path / "git-gazer"
+        sub.mkdir()
+        result = _infer_project_name(sub, [])
+        assert result == "Git Gazer"
+
+    def test_generic_slug_returns_empty(self, tmp_path: Path) -> None:
+        from gitgazer.scanner import _infer_project_name
+
+        # tmp_path name is auto-generated and unpredictable but we can test
+        # specific generic slugs.
+        for slug in ("repo", "src", "project", "workspace"):
+            sub = tmp_path / slug
+            sub.mkdir(exist_ok=True)
+            assert _infer_project_name(sub, []) == "", f"Expected empty for slug '{slug}'"
+
+    def test_overview_never_contains_bare_repo(self, tmp_path: Path) -> None:
+        """The Overview section must never contain a paragraph starting with 'repo'."""
+        from gitgazer.cli import _build_readme_section
+        from gitgazer.models import RepoAnalysis
+
+        # Fabricate an analysis whose root is named 'repo'.
+        (tmp_path / ".git").mkdir()
+        repo_root = tmp_path / "repo"
+        repo_root.mkdir()
+        analysis = RepoAnalysis(
+            root=repo_root,
+            entry_points=[],
+            modules=[],
+            changed_files=[],
+            summary="",
+            diagram='flowchart LR\n    EMPTY["(no modules detected)"]',
+            project_name="",
+        )
+
+        section = _build_readme_section(analysis)
+        overview_block = section.split("## Overview")[1].split("##")[0]
+        lines = [ln.strip() for ln in overview_block.splitlines() if ln.strip()]
+        # No line should be just the word "repo" (case-insensitive)
+        assert not any(ln.lower() == "repo" for ln in lines)
+        # The sentence should not start with "repo is a code repository."
+        full_text = " ".join(lines).lower()
+        assert not full_text.startswith("repo is")
+
+    def test_summary_does_not_start_with_repo_name(self, tmp_path: Path) -> None:
+        """_build_summary must not emit a bare directory-name as the first line."""
+        from unittest.mock import MagicMock, patch
+
+        from gitgazer.scanner import scan_repo
+
+        (tmp_path / ".git").mkdir()
+        (tmp_path / "mypkg").mkdir()
+        (tmp_path / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            analysis = scan_repo(tmp_path)
+
+        first_nonempty = next(
+            (ln.strip() for ln in analysis.summary.splitlines() if ln.strip()), ""
+        )
+        assert first_nonempty.lower() != tmp_path.name.lower(), (
+            f"summary must not start with bare repo name, got: {first_nonempty!r}"
+        )
+
+    def test_architecture_block_is_single_clean_fence(self, tmp_path: Path) -> None:
+        """Architecture section must be exactly ```mermaid … ``` with no stray markers."""
+        from gitgazer.cli import _build_readme_section
+        from gitgazer.models import RepoAnalysis
+
+        analysis = RepoAnalysis(
+            root=tmp_path / "myproject",
+            entry_points=[],
+            modules=[],
+            changed_files=[],
+            summary="",
+            diagram='flowchart LR\n    A["node"]',
+            project_name="myproject",
+            purpose_summary="Does something useful.",
+        )
+        section = _build_readme_section(analysis)
+        arch_block = section.split("## Architecture")[1].split("## Key Files")[0]
+        lines = arch_block.splitlines()
+
+        fence_open = [i for i, ln in enumerate(lines) if ln.strip() == "```mermaid"]
+        fence_close = [i for i, ln in enumerate(lines) if ln.strip() == "```"]
+        assert len(fence_open) == 1, f"Expected 1 opening fence, got {len(fence_open)}"
+        assert len(fence_close) == 1, f"Expected 1 closing fence, got {len(fence_close)}"
+        assert fence_open[0] < fence_close[0]
+        content_lines = lines[fence_open[0] + 1 : fence_close[0]]
+        assert any("flowchart" in ln for ln in content_lines), (
+            "flowchart directive must appear inside the fence"
+        )
+        outside_lines = lines[: fence_open[0]] + lines[fence_close[0] + 1 :]
+        assert not any(ln.strip().startswith("```") for ln in outside_lines), (
+            "No stray fence markers outside the Architecture block"
+        )
+
+    def test_architecture_block_strips_pre_fenced_diagram(self, tmp_path: Path) -> None:
+        """If diagram arrives pre-fenced, the output must still be a single clean fence."""
+        import re
+
+        from gitgazer.cli import _build_readme_section
+        from gitgazer.models import RepoAnalysis
+
+        analysis = RepoAnalysis(
+            root=tmp_path / "myproject",
+            entry_points=[],
+            modules=[],
+            changed_files=[],
+            summary="",
+            diagram="```mermaid\nflowchart LR\n    A[node]\n```",
+            project_name="myproject",
+            purpose_summary="Does something useful.",
+        )
+        section = _build_readme_section(analysis)
+        arch_block = section.split("## Architecture")[1].split("## Key Files")[0]
+        fences = re.findall(r"```", arch_block)
+        assert len(fences) == 2, (
+            f"Expected exactly 2 fence markers, got {len(fences)}: {arch_block!r}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# 11. LLM agent — enrich_with_llm
+# ---------------------------------------------------------------------------
+
+
+class TestLLMAgent:
+    """Tests for gitgazer.llm_agent."""
+
+    def _make_analysis(self) -> RepoAnalysis:
+        return RepoAnalysis(
+            root=Path("/tmp/myproject"),
+            entry_points=[],
+            modules=["app", "db"],
+            changed_files=[],
+            summary="A project summary.",
+            diagram='flowchart LR\n    A["app"]',
+            project_name="myproject",
+            purpose_summary="Does something useful.",
+            language_stats={"Python": 5},
+        )
+
+    def test_provider_none_returns_empty(self) -> None:
+        from gitgazer.llm_agent import LLMProvider, enrich_with_llm
+
+        analysis = self._make_analysis()
+        result = enrich_with_llm(analysis, provider=LLMProvider.none)
+        assert result == ""
+
+    def test_string_none_returns_empty(self) -> None:
+        from gitgazer.llm_agent import enrich_with_llm
+
+        analysis = self._make_analysis()
+        assert enrich_with_llm(analysis, provider="none") == ""
+
+    def test_unknown_provider_returns_empty(self) -> None:
+        from gitgazer.llm_agent import enrich_with_llm
+
+        analysis = self._make_analysis()
+        assert enrich_with_llm(analysis, provider="nonexistent") == ""
+
+    def test_no_key_returns_empty(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from gitgazer.llm_agent import enrich_with_llm
+
+        monkeypatch.delenv("GROQ_API_KEY", raising=False)
+        analysis = self._make_analysis()
+        # No key in env or explicit → returns empty without calling provider.
+        assert enrich_with_llm(analysis, provider="groq", api_key="") == ""
+
+    def test_rate_limit_returns_empty(self) -> None:
+        from unittest.mock import patch
+
+        import httpx
+
+        from gitgazer.llm_agent import enrich_with_llm
+
+        analysis = self._make_analysis()
+        mock_resp = httpx.Response(429, request=httpx.Request("POST", "https://example.com"))
+        with patch(
+            "gitgazer.llm_agent._call_groq",
+            side_effect=httpx.HTTPStatusError(
+                "rate limited", request=mock_resp.request, response=mock_resp
+            ),
+        ):
+            result = enrich_with_llm(analysis, provider="groq", api_key="sk-fake")
+        assert result == ""
+
+    def test_timeout_returns_empty(self) -> None:
+        from unittest.mock import patch
+
+        import httpx
+
+        from gitgazer.llm_agent import enrich_with_llm
+
+        analysis = self._make_analysis()
+        with patch(
+            "gitgazer.llm_agent._call_groq",
+            side_effect=httpx.TimeoutException("timed out"),
+        ):
+            result = enrich_with_llm(analysis, provider="groq", api_key="sk-fake")
+        assert result == ""
+
+    def test_successful_call_returns_prose(self) -> None:
+        from unittest.mock import patch
+
+        from gitgazer.llm_agent import enrich_with_llm
+
+        analysis = self._make_analysis()
+        # The mock must include ## Overview so it passes the response validator.
+        prose = "## Overview\n\nThis project analyses GitHub repositories and renders architecture diagrams."
+        with patch("gitgazer.llm_agent._call_groq", return_value=prose):
+            result = enrich_with_llm(analysis, provider="groq", api_key="sk-fake")
+        assert result == prose
+
+    def test_key_not_logged(self, caplog: pytest.LogCaptureFixture) -> None:
+        import logging
+        from unittest.mock import patch
+
+        import httpx
+
+        from gitgazer.llm_agent import enrich_with_llm
+
+        secret = "super_secret_key_xyz"
+        analysis = self._make_analysis()
+        mock_resp = httpx.Response(401, request=httpx.Request("POST", "https://example.com"))
+        with (
+            caplog.at_level(logging.WARNING, logger="gitgazer.llm_agent"),
+            patch(
+                "gitgazer.llm_agent._call_groq",
+                side_effect=httpx.HTTPStatusError(
+                    "auth failed", request=mock_resp.request, response=mock_resp
+                ),
+            ),
+        ):
+            enrich_with_llm(analysis, provider="groq", api_key=secret)
+
+        for record in caplog.records:
+            assert secret not in record.getMessage(), "API key must never appear in log messages"
+
+    def test_build_llm_context_excludes_secrets(self) -> None:
+        """build_llm_context must not include any token-shaped strings."""
+        from gitgazer.llm_agent import build_llm_context
+
+        analysis = self._make_analysis()
+        context = build_llm_context(analysis)
+        assert "ghp_" not in context
+        assert "sk-" not in context
+        assert isinstance(context, str)
+        assert len(context) > 50
+
+    def test_code_snippets_extracted_in_key_files(self, tmp_path: Path) -> None:
+        """Files with route decorators or HTTP calls must yield code snippets."""
+        from unittest.mock import MagicMock, patch
+
+        from gitgazer.scanner import scan_repo
+
+        (tmp_path / ".git").mkdir()
+        pkg = tmp_path / "myapp"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "routes.py").write_text(
+            '@app.get("/items")\nasync def list_items():\n    return []\n',
+            encoding="utf-8",
+        )
+        (pkg / "llm_service.py").write_text(
+            "import openai\n\ndef complete(prompt):\n"
+            "    return openai.chat.completions.create(model='gpt-4', messages=[])\n",
+            encoding="utf-8",
+        )
+
+        with patch("subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+            analysis = scan_repo(tmp_path)
+
+        # At least one file should have code snippets extracted.
+        all_snippets = [s for fi in analysis.key_files for s in fi.code_snippets]
+        assert all_snippets, "Expected at least one code snippet from route/LLM files"
+
+    def test_enhanced_summary_used_in_readme_section(self) -> None:
+        """When enhanced_summary is provided, it replaces the deterministic overview."""
+        from gitgazer.cli import _build_readme_section
+        from gitgazer.models import RepoAnalysis
+
+        analysis = RepoAnalysis(
+            root=Path("/tmp/myproject"),
+            entry_points=[],
+            modules=[],
+            changed_files=[],
+            summary="",
+            diagram='flowchart LR\n    EMPTY["(no modules detected)"]',
+            project_name="myproject",
+            purpose_summary="Deterministic fallback text.",
+        )
+        enhanced = "LLM-generated architectural overview prose."
+        section = _build_readme_section(analysis, enhanced_summary=enhanced)
+        overview = section.split("## Overview")[1].split("##")[0]
+        assert enhanced in overview
+        assert "Deterministic fallback text." not in overview

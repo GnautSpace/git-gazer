@@ -3,7 +3,8 @@
 Responsibilities
 ----------------
 * :func:`build_diagram` — convert a list of module names (and optionally a
-  set of changed-file paths) into a validated ``flowchart LR`` Mermaid string.
+  set of changed-file paths and semantic group metadata) into a validated
+  ``flowchart LR`` Mermaid string with meaningful subgraph clustering.
 * :func:`validate_mermaid` — syntactically vet a Mermaid diagram string and
   raise :class:`MermaidSafetyError` on the first detected violation.
 
@@ -35,11 +36,52 @@ _NEEDS_QUOTING_RE = re.compile(r"[^A-Za-z0-9_]")
 # Valid Mermaid arrow styles.
 _ARROW_RE = re.compile(r"-+>|=+>|\.+>")
 
-
 # Mermaid reserved words that cannot be used as bare node identifiers.
 _RESERVED_WORDS: frozenset[str] = frozenset(
     {"subgraph", "end", "flowchart", "graph", "classDef", "class", "direction"}
 )
+
+# Semantic layer → human-readable subgraph label.
+_GROUP_LABELS: dict[str, str] = {
+    "entry": "Entry / UI",
+    "core": "Core / Agent Logic",
+    "ai": "AI / LLM Layer",
+    "integration": "Integrations & Clients",
+    "data": "Data & Storage",
+    "other": "Other Components",
+}
+
+# Canonical layer ordering for subgraph layout (top → bottom).
+_GROUP_ORDER: list[str] = ["entry", "core", "ai", "integration", "data", "other"]
+
+# Per-layer Mermaid classDef definitions (high-contrast, dark-and-light-friendly).
+# Format: layer → (class name, classDef declaration)
+_GROUP_CLASSDEFS: dict[str, tuple[str, str]] = {
+    "entry": (
+        "entryLayer",
+        "classDef entryLayer fill:#4f46e5,stroke:#3730a3,color:#e0e7ff",
+    ),
+    "core": (
+        "coreLayer",
+        "classDef coreLayer fill:#0e7490,stroke:#164e63,color:#e0f7fa",
+    ),
+    "ai": (
+        "aiLayer",
+        "classDef aiLayer fill:#7c3aed,stroke:#5b21b6,color:#ede9fe",
+    ),
+    "integration": (
+        "integrationLayer",
+        "classDef integrationLayer fill:#b45309,stroke:#92400e,color:#fef3c7",
+    ),
+    "data": (
+        "dataLayer",
+        "classDef dataLayer fill:#065f46,stroke:#064e3b,color:#d1fae5",
+    ),
+    "other": (
+        "otherLayer",
+        "classDef otherLayer fill:#475569,stroke:#334155,color:#f1f5f9",
+    ),
+}
 
 
 class MermaidSafetyError(Exception):
@@ -55,17 +97,24 @@ def build_diagram(
     modules: list[str],
     changed_files: list[str] | None = None,
     edges: list[tuple[str, str]] | None = None,
+    module_groups: dict[str, str] | None = None,
 ) -> str:
     """Build a validated ``flowchart LR`` Mermaid diagram.
+
+    When *module_groups* is supplied the diagram uses semantic ``subgraph``
+    blocks (Application & Entry Points / Core & Domain Logic / Data &
+    External Services) and applies per-group color ``classDef`` styles so
+    nodes render in distinct colours in both GitHub Markdown and the GitGazer
+    web UI.  Without group data it falls back to a flat or prefix-clustered
+    layout.
 
     Args:
         modules: Logical module / package names to represent as nodes.
             Duplicate entries are deduplicated while preserving order.
         changed_files: File paths that changed in the latest merge commit.
-            Nodes whose module name is a prefix of any changed file will be
-            highlighted with the ``:::changed`` CSS class.
-        edges: Optional list of ``(from_module, to_module)`` dependency
-            pairs.  When *None*, no edges are drawn.
+        edges: Optional list of ``(from_module, to_module)`` dependency pairs.
+        module_groups: Optional mapping of module name → semantic group
+            (``'entry'``, ``'core'``, ``'data'``, ``'other'``).
 
     Returns:
         A validated Mermaid ``flowchart LR`` source string.
@@ -75,6 +124,7 @@ def build_diagram(
     """
     changed_files = changed_files or []
     edges = edges or []
+    module_groups = module_groups or {}
 
     # Deduplicate while preserving insertion order.
     seen: set[str] = set()
@@ -85,29 +135,29 @@ def build_diagram(
             unique_modules.append(m)
 
     if not unique_modules:
-        # Produce a minimal valid diagram for an empty repo.
         diagram = 'flowchart LR\n    EMPTY["(no modules detected)"]'
         validate_mermaid(diagram)
         return diagram
 
-    # Determine which modules were touched by recent changes.
     changed_modules: set[str] = _find_changed_modules(unique_modules, changed_files)
-
-    # Build node id → label mapping.
     node_ids: dict[str, str] = {m: _slugify(m) for m in unique_modules}
-
     lines: list[str] = ["flowchart LR"]
 
-    if len(unique_modules) <= _NODE_CAP:
-        # Simple flat graph.
+    use_groups = bool(module_groups) and len(set(module_groups.values())) > 1
+    total = len(unique_modules)
+
+    if use_groups and total <= _NODE_CAP:
+        # Semantic subgraph layout.
+        lines.extend(
+            _emit_semantic_subgraphs(unique_modules, module_groups, node_ids, changed_modules)
+        )
+    elif total <= _NODE_CAP:
+        # Flat graph — no subgraphs needed.
         for module in unique_modules:
             lines.append(_node_line(module, node_ids[module], module in changed_modules))
-        for src, dst in edges:
-            if src in node_ids and dst in node_ids:
-                lines.append(f"    {node_ids[src]} --> {node_ids[dst]}")
     else:
-        # Group into subgraphs by top-level directory / package prefix.
-        groups = _group_modules(unique_modules)
+        # Too many modules: cluster by semantic group first, then by prefix.
+        groups = _group_modules_semantic(unique_modules, module_groups)
         for group_name, group_members in groups.items():
             safe_group = _safe_subgraph_name(group_name)
             lines.append(f"    subgraph {safe_group}")
@@ -116,17 +166,82 @@ def build_diagram(
                     _node_line(module, node_ids[module], module in changed_modules, indent=8)
                 )
             lines.append("    end")
-        for src, dst in edges:
-            if src in node_ids and dst in node_ids:
-                lines.append(f"    {node_ids[src]} --> {node_ids[dst]}")
 
-    # Append classDef for highlighted nodes if any changed.
+    for src, dst in edges:
+        if src in node_ids and dst in node_ids:
+            lines.append(f"    {node_ids[src]} --> {node_ids[dst]}")
+
+    # Emit per-layer color classDefs for the layers actually present.
+    layers_present: set[str] = {module_groups.get(m, "other") for m in unique_modules}
+    for layer in _GROUP_ORDER:
+        if layer in layers_present:
+            _, classdef = _GROUP_CLASSDEFS[layer]
+            lines.append(f"    {classdef}")
+
+    # Apply layer class to each node (overridden by :::changed when applicable).
+    for module in unique_modules:
+        nid = node_ids[module]
+        layer = module_groups.get(module, "other")
+        class_name, _ = _GROUP_CLASSDEFS.get(layer, _GROUP_CLASSDEFS["other"])
+        if module not in changed_modules:
+            lines.append(f"    class {nid} {class_name}")
+
     if changed_modules:
         lines.append("    classDef changed fill:#f90,stroke:#c60,color:#000")
+        for module in changed_modules:
+            lines.append(f"    class {node_ids[module]} changed")
 
     diagram = "\n".join(lines)
     validate_mermaid(diagram)
     return diagram
+
+
+def _emit_semantic_subgraphs(
+    modules: list[str],
+    module_groups: dict[str, str],
+    node_ids: dict[str, str],
+    changed_modules: set[str],
+) -> list[str]:
+    """Emit ``subgraph`` blocks in canonical semantic order.
+
+    Only emits a subgraph block when it has at least one member; groups with
+    a single member that share a name with the whole repo are still wrapped
+    for clarity.
+
+    Args:
+        modules: Ordered deduplicated module list.
+        module_groups: Module → group mapping.
+        node_ids: Module → slugified Mermaid id mapping.
+        changed_modules: Set of modules touched by recent changes.
+
+    Returns:
+        List of Mermaid source lines (without the leading ``flowchart LR``).
+    """
+    # Determine which groups are actually occupied.
+    occupied: dict[str, list[str]] = {g: [] for g in _GROUP_ORDER}
+    for m in modules:
+        g = module_groups.get(m, "other")
+        occupied.setdefault(g, []).append(m)
+
+    # Count non-empty groups.
+    non_empty = [g for g in _GROUP_ORDER if occupied.get(g)]
+    lines: list[str] = []
+
+    for group in _GROUP_ORDER:
+        members = occupied.get(group, [])
+        if not members:
+            continue
+        # Only wrap in subgraph when there are multiple non-empty groups.
+        if len(non_empty) > 1:
+            label = _GROUP_LABELS.get(group, group)
+            lines.append(f"    subgraph {_safe_subgraph_name(label)}")
+            for m in members:
+                lines.append(_node_line(m, node_ids[m], m in changed_modules, indent=8))
+            lines.append("    end")
+        else:
+            for m in members:
+                lines.append(_node_line(m, node_ids[m], m in changed_modules))
+    return lines
 
 
 def validate_mermaid(diagram: str) -> None:
@@ -138,9 +253,11 @@ def validate_mermaid(diagram: str) -> None:
     2. The diagram starts with a recognised graph type directive.
     3. Every ``subgraph`` block is closed by a matching ``end``.
     4. Square brackets, round brackets, and curly braces are balanced within
-       each node definition line.
+       each node definition line (``classDef``, ``class``, and ``style``
+       lines are exempt from bracket-balance checking).
     5. Node labels containing non-alphanumeric characters are wrapped in
-       double-quotes.
+       double-quotes (``classDef``, ``class``, and ``style`` lines are
+       exempt from label-quoting checking).
 
     Args:
         diagram: The Mermaid source string to validate.
@@ -161,7 +278,9 @@ def validate_mermaid(diagram: str) -> None:
             f"got: {first_line!r}"
         )
 
-    # Count subgraph / end balance.
+    # Lines that use Mermaid class/style syntax — exempt from structural checks.
+    _STYLE_PREFIXES = ("classdef ", "class ", "style ")
+
     subgraph_depth = 0
     for lineno, line in enumerate(stripped.splitlines(), start=1):
         stripped_line = line.strip()
@@ -174,10 +293,11 @@ def validate_mermaid(diagram: str) -> None:
                     f"Unexpected 'end' on line {lineno} with no matching 'subgraph'."
                 )
 
-        # Check bracket balance inside label definitions (lines with [, (, {).
-        _check_bracket_balance(stripped_line, lineno)
+        # Skip bracket and quoting checks for styling directives.
+        if stripped_line.lower().startswith(_STYLE_PREFIXES):
+            continue
 
-        # Check that labels with special chars are quoted.
+        _check_bracket_balance(stripped_line, lineno)
         _check_label_quoting(stripped_line, lineno)
 
     if subgraph_depth != 0:
@@ -193,9 +313,8 @@ def _slugify(name: str) -> str:
     """Convert *name* to a safe ASCII Mermaid node identifier.
 
     Strips accents, replaces non-alphanumeric characters with underscores,
-    ensures the result starts with a letter, avoids Mermaid reserved words
-    (``subgraph``, ``end``, ``flowchart``, ``graph``), and truncates to 40
-    characters.
+    ensures the result starts with a letter, avoids Mermaid reserved words,
+    and truncates to 40 characters.
 
     Args:
         name: Raw module or file name.
@@ -203,7 +322,6 @@ def _slugify(name: str) -> str:
     Returns:
         A short, ASCII-safe identifier string.
     """
-    # Normalise unicode → ASCII approximation.
     nfkd = unicodedata.normalize("NFKD", name)
     ascii_str = nfkd.encode("ascii", "ignore").decode("ascii")
     slug = re.sub(r"[^A-Za-z0-9]", "_", ascii_str).strip("_")
@@ -230,7 +348,6 @@ def _quote_label(label: str) -> str:
     if label.startswith('"') and label.endswith('"'):
         return label
     if _NEEDS_QUOTING_RE.search(label):
-        # Escape any internal double-quotes.
         escaped = label.replace('"', '\\"')
         return f'"{escaped}"'
     return label
@@ -272,9 +389,6 @@ def _safe_subgraph_name(name: str) -> str:
 def _find_changed_modules(modules: list[str], changed_files: list[str]) -> set[str]:
     """Return the subset of *modules* touched by *changed_files*.
 
-    A module is considered touched if any changed file path starts with the
-    module name (using ``/`` as the path separator).
-
     Args:
         modules: Detected module names.
         changed_files: File paths changed in the latest merge.
@@ -292,12 +406,44 @@ def _find_changed_modules(modules: list[str], changed_files: list[str]) -> set[s
     return changed
 
 
+def _group_modules_semantic(
+    modules: list[str],
+    module_groups: dict[str, str],
+) -> dict[str, list[str]]:
+    """Cluster modules into groups for over-cap diagrams, preferring semantic groups.
+
+    Uses semantic group labels when available, falls back to prefix clustering
+    and merges tiny groups into 'other' until count ≤ _NODE_CAP.
+
+    Args:
+        modules: Full list of module names (len > _NODE_CAP).
+        module_groups: Module → semantic group mapping.
+
+    Returns:
+        Ordered dict mapping group label → list of member module names.
+    """
+    raw_groups: dict[str, list[str]] = defaultdict(list)
+    for module in modules:
+        if module in module_groups:
+            label = _GROUP_LABELS.get(module_groups[module], module_groups[module])
+        else:
+            top = module.split(".")[0].split("/")[0] or module
+            label = top
+        raw_groups[label].append(module)
+
+    while len(raw_groups) > _NODE_CAP:
+        smallest_key = min(raw_groups, key=lambda k: len(raw_groups[k]))
+        other = raw_groups.pop(smallest_key)
+        raw_groups.setdefault("Other Components", []).extend(other)
+
+    return dict(raw_groups)
+
+
 def _group_modules(modules: list[str]) -> dict[str, list[str]]:
     """Cluster *modules* into groups so the total fits within ``_NODE_CAP``.
 
-    Groups by top-level package (the portion of the name before the first
-    ``.`` or ``/``).  Groups with a single member are kept as-is; tiny groups
-    are merged into an "other" bucket until the count is ≤ ``_NODE_CAP``.
+    Groups by top-level package prefix; merges smallest into 'other' until
+    count ≤ ``_NODE_CAP``.
 
     Args:
         modules: Full list of module names (len > _NODE_CAP).
@@ -310,7 +456,6 @@ def _group_modules(modules: list[str]) -> dict[str, list[str]]:
         top = module.split(".")[0].split("/")[0] or module
         raw_groups[top].append(module)
 
-    # If still too many groups, merge smallest into "other".
     while len(raw_groups) > _NODE_CAP:
         smallest_key = min(raw_groups, key=lambda k: len(raw_groups[k]))
         other = raw_groups.pop(smallest_key)
@@ -322,10 +467,6 @@ def _group_modules(modules: list[str]) -> dict[str, list[str]]:
 def _check_bracket_balance(line: str, lineno: int) -> None:
     """Raise :class:`MermaidSafetyError` if brackets are unbalanced on *line*.
 
-    Only inspects lines that appear to contain a node definition (i.e. lines
-    containing ``[`` outside of a quoted string context).  Arrow lines and
-    pure identifier lines are skipped.
-
     Args:
         line: A single stripped Mermaid source line.
         lineno: 1-based line number for error messages.
@@ -333,10 +474,8 @@ def _check_bracket_balance(line: str, lineno: int) -> None:
     Raises:
         MermaidSafetyError: If a bracket pair is not properly closed.
     """
-    # Only check lines that look like node definitions.
     if "[" not in line and "(" not in line and "{" not in line:
         return
-    # Skip pure comment or directive lines.
     if line.startswith("%%") or line.startswith("flowchart") or line.startswith("graph"):
         return
 
@@ -364,19 +503,13 @@ def _check_bracket_balance(line: str, lineno: int) -> None:
 def _check_label_quoting(line: str, lineno: int) -> None:
     """Raise :class:`MermaidSafetyError` if a node label needs quoting but isn't.
 
-    Scans for Mermaid node label patterns of the form ``id[label]`` where
-    *label* contains spaces or punctuation without being wrapped in quotes.
-
     Args:
         line: A single stripped Mermaid source line.
         lineno: 1-based line number for error messages.
 
     Raises:
-        MermaidSafetyError: If an unquoted label with special characters is
-            detected.
+        MermaidSafetyError: If an unquoted label with special characters is detected.
     """
-    # Match node patterns: identifier followed by [label] where label is not quoted.
-    # Pattern: word_chars [ not-starting-with-quote, containing space/punct ]
     unquoted_label_re = re.compile(r'\w+\[([^"\]][^\]]*)\]')
     for match in unquoted_label_re.finditer(line):
         label_content = match.group(1)

@@ -8,7 +8,7 @@ no extra file-discovery headaches.
 
 from __future__ import annotations
 
-_HTML = """<!DOCTYPE html>
+_HTML = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -185,10 +185,69 @@ _HTML = """<!DOCTYPE html>
           autocomplete="off"
           spellcheck="false"
         />
+
+        <!-- Optional GitHub token (collapsible) -->
+        <details class="mt-3">
+          <summary class="text-xs text-ghost-500 hover:text-ghost-300 transition-colors cursor-pointer select-none">
+            🔑 GitHub Token <span class="text-ghost-700">(optional — for private repos)</span>
+          </summary>
+          <div class="mt-2">
+            <input
+              id="github-token"
+              type="password"
+              placeholder="ghp_… (read-only token)"
+              autocomplete="off"
+              spellcheck="false"
+              class="w-full bg-ghost-950 border border-ghost-700 rounded
+                     px-3 py-2 text-sm text-ghost-100 placeholder-ghost-600
+                     focus:border-ghost-500 transition-colors"
+            />
+            <p class="mt-1 text-xs text-ghost-600">
+              Never stored or logged. Used only for the clone request.
+            </p>
+          </div>
+        </details>
+
+        <!-- Optional AI Enhancer (collapsible) -->
+        <details class="mt-3">
+          <summary class="text-xs text-ghost-500 hover:text-ghost-300 transition-colors cursor-pointer select-none">
+            🤖 AI Enhancer <span class="text-ghost-700">(optional — Living Architecture Agent)</span>
+          </summary>
+          <div class="mt-2 space-y-2">
+            <select
+              id="llm-provider"
+              class="w-full bg-ghost-950 border border-ghost-700 rounded
+                     px-3 py-2 text-sm text-ghost-100
+                     focus:border-ghost-500 transition-colors"
+              onchange="toggleApiKeyInput()"
+            >
+              <option value="none">None (deterministic)</option>
+              <option value="groq">Groq — llama-3.3-70b-versatile (free tier)</option>
+              <option value="openrouter">OpenRouter — llama-3.3-70b-instruct:free</option>
+              <option value="gemini">Gemini 3.5 Flash-Lite (free tier)</option>
+            </select>
+            <div id="api-key-row" class="hidden">
+              <input
+                id="api-key"
+                type="password"
+                placeholder="API key (or set env var on the server)"
+                autocomplete="off"
+                spellcheck="false"
+                class="w-full bg-ghost-950 border border-ghost-700 rounded
+                       px-3 py-2 text-sm text-ghost-100 placeholder-ghost-600
+                       focus:border-ghost-500 transition-colors"
+              />
+              <p class="mt-1 text-xs text-ghost-600">
+                Never stored or logged. Falls back to server env var if empty.
+              </p>
+            </div>
+          </div>
+        </details>
+
         <button
           id="analyse-btn"
           onclick="runAnalysis()"
-          class="mt-3 w-full bg-ghost-700 hover:bg-ghost-600 active:bg-ghost-800
+          class="mt-4 w-full bg-ghost-700 hover:bg-ghost-600 active:bg-ghost-800
                  text-ghost-100 font-semibold rounded px-4 py-2 text-sm
                  transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
         >
@@ -204,7 +263,14 @@ _HTML = """<!DOCTYPE html>
       <section id="summary-section" class="hidden p-5 border-b border-ghost-800">
         <div class="flex items-center justify-between mb-2">
           <h2 class="text-xs uppercase tracking-wider text-ghost-400">Overview</h2>
-          <span id="repo-label" class="text-xs text-ghost-500"></span>
+          <div class="flex items-center gap-2">
+            <span id="ai-badge"
+              class="hidden text-xs bg-ghost-800 border border-ghost-600
+                     text-ghost-300 rounded px-2 py-0.5">
+              ✨ AI-enhanced
+            </span>
+            <span id="repo-label" class="text-xs text-ghost-500"></span>
+          </div>
         </div>
         <pre id="summary-text"
           class="text-xs text-ghost-200 whitespace-pre-wrap leading-relaxed"
@@ -320,6 +386,16 @@ _HTML = """<!DOCTYPE html>
     function show(id)  { document.getElementById(id).classList.remove('hidden'); }
     function hide(id)  { document.getElementById(id).classList.add('hidden'); }
 
+    // Show/hide the API key row based on the selected provider.
+    function toggleApiKeyInput() {
+      const provider = document.getElementById('llm-provider').value;
+      if (provider === 'none') {
+        hide('api-key-row');
+      } else {
+        show('api-key-row');
+      }
+    }
+
     function setLoading(on) {
       const btn = document.getElementById('analyse-btn');
       btn.disabled = on;
@@ -337,20 +413,171 @@ _HTML = """<!DOCTYPE html>
       document.getElementById('error-box').classList.add('hidden');
     }
 
-    // Build a simple README markdown string from the response
+    // Build a developer-friendly README markdown string from the analysis response.
+    // When enhanced_summary is provided by the LLM, it IS the complete README section.
+    // Otherwise fall back to the deterministic template.
+    // Sections (deterministic): Overview · Architecture · Key Files & Responsibilities ·
+    //           Tech Stack & Integrations · Quickstart · Latest Merge Update
     function buildReadmeSection(data) {
-      const lines = [];
-      lines.push('<!-- GITGAZER:START -->');
-      lines.push('## Overview', '', data.summary, '');
-      lines.push('## Modules', '');
-      lines.push(data.modules.map(m => `- \`${m}\``).join('\\n'), '');
-      if (data.entry_points.length) {
-        lines.push('## Entry Points', '');
-        lines.push(data.entry_points.map(e => `- \`${e}\``).join('\\n'), '');
+      const L = [];  // accumulated lines
+
+      // Helper: strip markdown bold/code markers for plain text display.
+      function plainText(s) {
+        return s.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').trim();
       }
-      lines.push('## Architecture Diagram', '', '```mermaid', data.diagram, '```', '');
-      lines.push('<!-- GITGAZER:END -->');
-      return lines.join('\\n');
+
+      L.push('<!-- GITGAZER:START -->');
+
+      // ── When the LLM produced a full README section, use it directly ───
+      const enhanced = (data.enhanced_summary || '').trim();
+      if (enhanced) {
+        // Locate ## Overview and start from there, discarding any preamble.
+        const overviewIdx = enhanced.indexOf('## Overview');
+        const content = overviewIdx >= 0 ? enhanced.slice(overviewIdx) : enhanced;
+
+        // Strip any accidental outer ```markdown wrapper the model may have
+        // emitted around the entire response (individual code fences are kept).
+        const unwrapped = content.replace(
+          /^```(?:markdown|text|plaintext)?\s*\n([\s\S]*?)\n```\s*$/i,
+          (_, inner) => inner.trim()
+        ).trim();
+
+        L.push(unwrapped);
+        L.push('');
+        L.push('<!-- GITGAZER:END -->');
+        return L.join('\n');
+      }
+
+      // ── Deterministic fallback ─────────────────────────────────────────
+
+      // ── Overview ──────────────────────────────────────────────────────
+      L.push('## Overview', '');
+      {
+        const repoShortName = (data.repo_name || '').split('/').pop().toLowerCase();
+        const purposeLine = data.summary
+          .split('\n')
+          .map(l => l.trim())
+          .find(t =>
+            t.length > 0 &&
+            t.toLowerCase() !== repoShortName &&
+            !/^(key modules|primary language|file breakdown|frameworks|external integrations|entry points|latest merge)/i.test(t)
+          ) || '';
+        const purpose = plainText(purposeLine);
+        if (purpose) L.push(purpose);
+
+        if (data.modules && data.modules.length) {
+          L.push(`It exposes ${data.modules.length} top-level module(s): ${
+            data.modules.slice(0, 4).map(m => '`' + m + '`').join(', ')
+          }${data.modules.length > 4 ? ', and more' : ''}.`);
+        }
+
+        const totalFiles = Object.values(data.languages || {}).reduce((a, b) => a + b, 0);
+        const primaryLang = Object.entries(data.languages || {})
+          .sort((a, b) => b[1] - a[1])[0];
+        if (primaryLang) {
+          L.push(`The codebase is primarily ${primaryLang[0]} (${totalFiles} source files).`);
+        }
+        L.push('');
+      }
+
+      // ── Architecture ──────────────────────────────────────────────────
+      L.push('## Architecture', '');
+      L.push('```mermaid', data.diagram, '```', '');
+
+      // ── Key Files & Responsibilities ──────────────────────────────────
+      L.push('## Key Files & Responsibilities', '');
+      L.push('| File | Layer | What It Does |');
+      L.push('|------|-------|--------------|');
+      {
+        const LAYER_LABEL = {
+          entry: 'Entry / UI',
+          core: 'Core / Agent Logic',
+          ai: 'AI / LLM Layer',
+          integration: 'Integrations & Clients',
+          data: 'Data & Storage',
+          other: 'Other',
+        };
+        const kf = (data.key_files || []).filter(f =>
+          !/^tests?\//i.test(f.path) && f.path !== '__init__.py'
+        );
+        if (kf.length) {
+          kf.forEach(f => {
+            const layer = LAYER_LABEL[f.layer] || f.layer;
+            const purpose = (f.purpose || f.path).replace(/\|/g, '\\|');
+            L.push(`| \`${f.path}\` | ${layer} | ${purpose} |`);
+          });
+        } else {
+          // Fallback: use module list.
+          (data.modules || []).filter(m => !/^tests?$/i.test(m)).slice(0, 8).forEach(m => {
+            L.push(`| \`${m}\` | Core / Domain | ${m} module |`);
+          });
+        }
+      }
+      L.push('');
+
+      // ── Tech Stack & Integrations ──────────────────────────────────────
+      L.push('## Tech Stack & Integrations', '');
+      {
+        // Extract framework hints from the summary "Frameworks & tools:" line.
+        const fwLine = data.summary.split('\n')
+          .find(l => /frameworks/i.test(l)) || '';
+        const fwRaw = plainText(fwLine.replace(/^frameworks.*?:/i, '')).trim();
+        const eiLine = data.summary.split('\n')
+          .find(l => /external integrations/i.test(l)) || '';
+        const eiRaw = plainText(eiLine.replace(/^external integrations.*?:/i, '')).trim();
+
+        // Merge both sources, deduplicate on first word.
+        const mentioned = new Set();
+        const addTech = item => {
+          const key = item.trim().split(' ')[0].toLowerCase();
+          if (item.trim() && !mentioned.has(key)) {
+            L.push(`- ${item.trim()}`);
+            mentioned.add(key);
+            mentioned.add(item.trim().toLowerCase());
+          }
+        };
+        if (fwRaw) fwRaw.split(',').forEach(s => addTech(s.trim()));
+        if (eiRaw) eiRaw.split(',').forEach(s => addTech(s.trim()));
+        if (mentioned.size === 0) {
+          const primaryLang = Object.entries(data.languages || {})
+            .sort((a, b) => b[1] - a[1])[0];
+          if (primaryLang) L.push(`- ${primaryLang[0]} (primary language)`);
+        }
+      }
+      L.push('');
+
+      // ── Quickstart ────────────────────────────────────────────────────
+      L.push('## Quickstart', '');
+      {
+        const eps = (data.entry_points || []).slice(0, 2);
+        L.push('```bash');
+        L.push('pip install -e .');
+        if (eps.length) {
+          eps.forEach(ep => L.push(`python ${ep}`));
+        } else {
+          L.push('# See project documentation for run commands');
+        }
+        L.push('```');
+      }
+      L.push('');
+
+      // ── Latest Merge Update ───────────────────────────────────────────
+      L.push('## Latest Merge Update', '');
+      {
+        const cf = data.changed_files || [];
+        if (cf.length) {
+          L.push(`The most recent merge touched ${cf.length} file(s):`);
+          L.push('');
+          cf.slice(0, 8).forEach(f => L.push(`- \`${f}\``));
+          if (cf.length > 8) L.push(`- _…and ${cf.length - 8} more_`);
+        } else {
+          L.push('_No merge commit found, or no files changed in the latest merge._');
+        }
+      }
+      L.push('');
+
+      L.push('<!-- GITGAZER:END -->');
+      return L.join('\n');
     }
 
     // Language bar chart
@@ -402,13 +629,23 @@ _HTML = """<!DOCTYPE html>
       ['summary-section','modules-section','langs-section',
        'eps-section','readme-section'].forEach(hide);
       hide('diagram-container');
+      hide('ai-badge');
       show('empty-state');
+
+      const githubToken = document.getElementById('github-token').value.trim();
+      const llmProvider = document.getElementById('llm-provider').value;
+      const apiKey = document.getElementById('api-key').value.trim();
 
       try {
         const res = await fetch('/analyse', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url }),
+          body: JSON.stringify({
+            url,
+            github_token: githubToken,
+            llm_provider: llmProvider,
+            api_key: apiKey,
+          }),
         });
 
         if (!res.ok) {
@@ -420,9 +657,40 @@ _HTML = """<!DOCTYPE html>
 
         // --- Summary ---
         document.getElementById('repo-label').textContent = data.repo_name;
-        // Strip markdown headings from summary for cleaner display
-        document.getElementById('summary-text').textContent =
-          data.summary.replace(/^#{1,3} .+$/gm, '').trim();
+        // Prefer LLM-enhanced summary when available; extract the Overview prose.
+        // For deterministic fallback, strip markdown markers for readability.
+        let displaySummary = '';
+        const enhancedTrim = (data.enhanced_summary || '').trim();
+        if (enhancedTrim) {
+          // Extract the ## Overview section: everything between ## Overview and
+          // the next ## heading (or end of string).
+          const overviewMatch = enhancedTrim.match(
+            /## Overview\s*\n([\s\S]*?)(?=\n## |\n```mermaid|$)/
+          );
+          if (overviewMatch) {
+            // Clean up the extracted prose: remove stray markdown artifacts.
+            displaySummary = overviewMatch[1]
+              .replace(/```[\s\S]*?```/g, '')     // strip inner code fences
+              .replace(/^\s*[-*]\s+/gm, '')        // strip bullet markers
+              .replace(/\*\*([^*]+)\*\*/g, '$1')   // unbold
+              .replace(/`([^`]+)`/g, '$1')          // un-code-span
+              .replace(/\n{3,}/g, '\n\n')           // collapse excess blank lines
+              .trim();
+          } else {
+            // Fallback: use the first 400 chars of the enhanced summary.
+            displaySummary = enhancedTrim.replace(/^## \w.*$/gm, '').trim().slice(0, 400);
+          }
+        } else {
+          displaySummary = (data.summary || '')
+            .replace(/^#{1,3} .+$/gm, '')
+            .replace(/\*\*([^*]+)\*\*/g, '$1')
+            .replace(/`([^`]+)`/g, '$1')
+            .trim();
+        }
+        document.getElementById('summary-text').textContent = displaySummary;
+        if (enhancedTrim) {
+          show('ai-badge');
+        }
         show('summary-section');
 
         // --- Modules ---
@@ -455,7 +723,23 @@ _HTML = """<!DOCTYPE html>
         show('readme-section');
 
         // --- Diagram ---
-        await renderMermaid(data.diagram);
+        // If the LLM produced a full README section, extract the Mermaid diagram
+        // from the ## System Architecture section. Fall back to the deterministic
+        // diagram when extraction fails or the extracted diagram is invalid.
+        let diagramSrc = data.diagram;
+        if (enhancedTrim) {
+          // Try to extract a mermaid fence from anywhere in the LLM response.
+          const mermaidMatch = enhancedTrim.match(/```mermaid\s*([\s\S]*?)```/);
+          if (mermaidMatch) {
+            const llmDiagram = mermaidMatch[1].trim();
+            // Accept the LLM diagram only when it starts with a valid flowchart
+            // directive; otherwise the deterministic diagram is safer.
+            if (llmDiagram && /^flowchart\s+\w+/i.test(llmDiagram)) {
+              diagramSrc = llmDiagram;
+            }
+          }
+        }
+        await renderMermaid(diagramSrc);
 
       } catch (err) {
         showError('Error: ' + err.message);
