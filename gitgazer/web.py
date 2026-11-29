@@ -32,6 +32,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from gitgazer.llm_agent import enrich_with_llm
+from gitgazer.mermaid import sanitize_mermaid
 from gitgazer.scanner import extract_deep_code_context, scan_repo
 from gitgazer.server.render import render_index
 
@@ -279,7 +280,7 @@ def _analyse_remote_repo(
         project_name=analysis.project_name,
         summary=analysis.summary,
         enhanced_summary=enhanced,
-        diagram=analysis.diagram,
+        diagram=sanitize_mermaid(analysis.diagram),
         modules=analysis.modules,
         entry_points=[str(p) for p in analysis.entry_points],
         languages=analysis.language_stats,

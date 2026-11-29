@@ -28,6 +28,7 @@ from gitgazer.mermaid import (
     _quote_label,
     _slugify,
     build_diagram,
+    sanitize_mermaid,
     validate_mermaid,
 )
 from gitgazer.models import RepoAnalysis
@@ -481,6 +482,123 @@ class TestQuoteLabel:
         result = _quote_label('say "hi"')
         assert result.startswith('"')
         assert result.endswith('"')
+
+
+# ---------------------------------------------------------------------------
+# 4b. sanitize_mermaid — unit tests
+# ---------------------------------------------------------------------------
+
+
+class TestSanitizeMermaid:
+    """Unit tests for the LLM diagram sanitizer."""
+
+    def test_passthrough_clean_diagram(self) -> None:
+        """A well-formed diagram is returned unchanged (modulo whitespace)."""
+        diagram = (
+            "flowchart LR\n"
+            '    A["node a"]\n'
+            "    classDef myClass fill:#f00,stroke:#c00,color:#fff\n"
+            "    class A myClass\n"
+        )
+        result = sanitize_mermaid(diagram)
+        validate_mermaid(result)
+        assert "classDef myClass" in result
+        assert "class A myClass" in result
+
+    def test_splits_end_concatenated_via_semicolon(self) -> None:
+        """'class agent AI;end' drops the spurious ';end' and keeps 'class agent AI'."""
+        diagram = "flowchart LR\n    classDef AI fill:#f00\n    class agent AI;end\n"
+        result = sanitize_mermaid(diagram)
+        lines = [line.strip() for line in result.splitlines()]
+        # The stray 'end' produced by splitting a class line must be discarded —
+        # it is not a valid subgraph terminator and would cause a parse error.
+        assert "end" not in lines
+        assert "class agent AI" in lines
+        validate_mermaid(result)
+
+    def test_expands_comma_separated_class_statement(self) -> None:
+        """'class a,b,c MyClass' expands to three separate class lines."""
+        diagram = (
+            "flowchart LR\n"
+            '    A["a"]\n    B["b"]\n    C["c"]\n'
+            "    classDef MyClass fill:#0f0\n"
+            "    class A,B,C MyClass\n"
+        )
+        result = sanitize_mermaid(diagram)
+        validate_mermaid(result)
+        assert "class A MyClass" in result
+        assert "class B MyClass" in result
+        assert "class C MyClass" in result
+        assert "class A,B,C MyClass" not in result
+
+    def test_removes_undefined_class_reference(self) -> None:
+        """'class node Undefined' is removed when Undefined is never declared."""
+        diagram = (
+            "flowchart LR\n"
+            '    agent["agent"]\n'
+            "    classDef AI fill:#f00\n"
+            "    class agent AI\n"
+            "    class agent Undefined\n"
+        )
+        result = sanitize_mermaid(diagram)
+        assert "class agent AI" in result
+        assert "class agent Undefined" not in result
+
+    def test_keeps_changed_class_without_classdef(self) -> None:
+        """'class X changed' is kept because 'changed' is implicitly whitelisted."""
+        diagram = (
+            "flowchart LR\n"
+            '    X["x"]:::changed\n'
+            "    classDef changed fill:#f90,stroke:#c60,color:#000\n"
+            "    class X changed\n"
+        )
+        result = sanitize_mermaid(diagram)
+        assert "class X changed" in result
+
+    def test_trailing_semicolons_stripped(self) -> None:
+        """Trailing semicolons on classDef / class / style lines are removed."""
+        diagram = "flowchart LR\n    classDef foo fill:#abc;\n    class A foo;\n"
+        result = sanitize_mermaid(diagram)
+        assert "classDef foo fill:#abc;" not in result
+        assert "class A foo;" not in result
+
+    def test_empty_string_passthrough(self) -> None:
+        """Empty input is returned as-is without raising."""
+        assert sanitize_mermaid("") == ""
+        assert sanitize_mermaid("   ") == "   "
+
+    def test_output_passes_validate_mermaid_for_typical_llm_output(self) -> None:
+        """A realistic LLM-generated diagram with common issues passes after sanitize."""
+        llm_diagram = textwrap.dedent(
+            """\
+            flowchart LR
+                subgraph "Entry / UI"
+                    cli["cli.py"]
+                end
+                subgraph "Core Logic"
+                    scanner["scanner.py"]
+                    mermaid_mod["mermaid.py"]
+                end
+                subgraph "AI / LLM Layer"
+                    llm_agent["llm_agent.py"]
+                end
+                cli --> scanner
+                scanner --> mermaid_mod
+                scanner --> llm_agent
+                classDef entryLayer fill:#3730a3,stroke:#818cf8,color:#f8fafc
+                classDef coreLayer fill:#0e4d6e,stroke:#38bdf8,color:#f8fafc
+                classDef aiLayer fill:#5b21b6,stroke:#a78bfa,color:#f8fafc
+                class cli entryLayer
+                class scanner,mermaid_mod coreLayer;end
+                class llm_agent aiLayer
+            """
+        )
+        result = sanitize_mermaid(llm_diagram)
+        validate_mermaid(result)
+        # Verify the expansion happened
+        assert "class scanner coreLayer" in result
+        assert "class mermaid_mod coreLayer" in result
+        assert "class scanner,mermaid_mod coreLayer;end" not in result
 
 
 # ---------------------------------------------------------------------------

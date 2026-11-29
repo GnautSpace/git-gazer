@@ -7,6 +7,10 @@ Responsibilities
   ``flowchart LR`` Mermaid string with meaningful subgraph clustering.
 * :func:`validate_mermaid` — syntactically vet a Mermaid diagram string and
   raise :class:`MermaidSafetyError` on the first detected violation.
+* :func:`sanitize_mermaid` — normalize LLM-generated or combined Mermaid
+  source so that ``end`` always sits on its own line, ``classDef``/``class``
+  statements are well-formed, and dangling ``class`` references to undefined
+  class names are removed before the diagram reaches the renderer.
 
 Safety invariants (enforced at runtime):
 - All node labels containing spaces, punctuation, or special characters are
@@ -54,32 +58,34 @@ _GROUP_LABELS: dict[str, str] = {
 # Canonical layer ordering for subgraph layout (top → bottom).
 _GROUP_ORDER: list[str] = ["entry", "core", "ai", "integration", "data", "other"]
 
-# Per-layer Mermaid classDef definitions (high-contrast, dark-and-light-friendly).
+# Per-layer Mermaid classDef definitions.
+# Colors are rich, saturated, high-contrast fills for the dark UI background,
+# with bright borders and near-white text for legibility.
 # Format: layer → (class name, classDef declaration)
 _GROUP_CLASSDEFS: dict[str, tuple[str, str]] = {
     "entry": (
         "entryLayer",
-        "classDef entryLayer fill:#4f46e5,stroke:#3730a3,color:#e0e7ff",
+        "classDef entryLayer fill:#3730a3,stroke:#818cf8,color:#f8fafc",
     ),
     "core": (
         "coreLayer",
-        "classDef coreLayer fill:#0e7490,stroke:#164e63,color:#e0f7fa",
+        "classDef coreLayer fill:#0e4d6e,stroke:#38bdf8,color:#f8fafc",
     ),
     "ai": (
         "aiLayer",
-        "classDef aiLayer fill:#7c3aed,stroke:#5b21b6,color:#ede9fe",
+        "classDef aiLayer fill:#5b21b6,stroke:#a78bfa,color:#f8fafc",
     ),
     "integration": (
         "integrationLayer",
-        "classDef integrationLayer fill:#b45309,stroke:#92400e,color:#fef3c7",
+        "classDef integrationLayer fill:#92400e,stroke:#fbbf24,color:#f8fafc",
     ),
     "data": (
         "dataLayer",
-        "classDef dataLayer fill:#065f46,stroke:#064e3b,color:#d1fae5",
+        "classDef dataLayer fill:#064e3b,stroke:#34d399,color:#f8fafc",
     ),
     "other": (
         "otherLayer",
-        "classDef otherLayer fill:#475569,stroke:#334155,color:#f1f5f9",
+        "classDef otherLayer fill:#1e293b,stroke:#94a3b8,color:#f8fafc",
     ),
 }
 
@@ -302,6 +308,96 @@ def validate_mermaid(diagram: str) -> None:
 
     if subgraph_depth != 0:
         raise MermaidSafetyError(f"{subgraph_depth} unclosed 'subgraph' block(s) detected.")
+
+
+def _split_outside_quotes(s: str, sep: str = ";") -> list[str]:
+    """Split *s* on *sep*, ignoring separators inside double quotes."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_q = False
+    for ch in s:
+        if ch == '"':
+            in_q = not in_q
+        if ch == sep and not in_q:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return parts
+
+
+def sanitize_mermaid(diagram: str) -> str:
+    """Normalize LLM-generated Mermaid source to fix common parser errors.
+
+    1. Splits semicolon-concatenated tokens (outside quotes) onto separate
+       lines, dropping stray ``end`` tokens left over from styling lines.
+    2. Expands ``class a,b,c Name`` into one ``class`` line per node.
+    3. Strips trailing semicolons from classDef / class / style lines.
+    4. Removes ``class X Y`` lines where ``Y`` is not a declared classDef.
+    """
+    if not diagram or not diagram.strip():
+        return diagram
+
+    # Pass 1: split on ';' outside quotes
+    expanded: list[str] = []
+    for raw_line in diagram.splitlines():
+        indent = len(raw_line) - len(raw_line.lstrip())
+        pad = " " * indent
+        stripped = raw_line.strip()
+
+        parts = [p.strip() for p in _split_outside_quotes(stripped) if p.strip()]
+        if len(parts) <= 1:
+            expanded.append(raw_line.rstrip(";"))
+            continue
+
+        is_styling_line = stripped.lower().startswith(("class ", "classdef ", "style "))
+        for part in parts:
+            if part == "end" and is_styling_line:
+                continue
+            expanded.append(pad + part)
+
+    # Pass 2: expand multi-node class statements
+    expanded2: list[str] = []
+    _CLASS_STMT_RE = re.compile(r"^(class\s+)([A-Za-z0-9_,]+)\s+([A-Za-z0-9_]+)\s*$")
+    for raw_line in expanded:
+        indent = len(raw_line) - len(raw_line.lstrip())
+        pad = " " * indent
+        stripped = raw_line.strip().rstrip(";")
+
+        lower = stripped.lower()
+        if lower.startswith(("classdef ", "class ", "style ")):
+            m = _CLASS_STMT_RE.match(stripped)
+            if m and "," in m.group(2):
+                class_name = m.group(3)
+                for node_id in m.group(2).split(","):
+                    node_id = node_id.strip()
+                    if node_id:
+                        expanded2.append(f"{pad}class {node_id} {class_name}")
+                continue
+            expanded2.append(pad + stripped)
+        else:
+            expanded2.append(raw_line.rstrip(";"))
+
+    # Pass 3: collect declared classDef names
+    _CLASSDEF_NAME_RE = re.compile(r"^\s*classDef\s+(\S+)", re.IGNORECASE)
+    declared_classes: set[str] = {"changed"}
+    for line in expanded2:
+        m = _CLASSDEF_NAME_RE.match(line)
+        if m:
+            declared_classes.add(m.group(1))
+
+    # Pass 4: drop class statements that reference undefined classes
+    _CLASS_ASSIGN_RE = re.compile(r"^\s*class\s+\S+\s+(\S+)\s*$", re.IGNORECASE)
+    final: list[str] = []
+    for line in expanded2:
+        m = _CLASS_ASSIGN_RE.match(line)
+        if m and m.group(1) not in declared_classes:
+            logger.debug("sanitize_mermaid: removing undefined class reference %r", line)
+            continue
+        final.append(line)
+
+    return "\n".join(final)
 
 
 # ---------------------------------------------------------------------------

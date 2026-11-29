@@ -52,7 +52,7 @@ _HTML = r"""<!DOCTYPE html>
 
   <style>
     /* ------------------------------------------------------------------ */
-    /* Spooky-minimal GitGazer dark theme                                   */
+    /* Spooky-minimal GitGazer dark theme                                 */
     /* ------------------------------------------------------------------ */
     @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;600&display=swap');
 
@@ -89,10 +89,20 @@ _HTML = r"""<!DOCTYPE html>
       box-shadow: 0 0 0 2px #5757e0, 0 0 20px 2px rgba(87, 87, 224, 0.4);
     }
 
-    /* Mermaid container — override Mermaid's white background */
-    .mermaid svg {
+    /* Mermaid container — the diagram lives in #mermaid-output, so the
+       selectors target that id (there is no ".mermaid" element). */
+    #mermaid-output svg {
       background: transparent !important;
       max-width: 100%;
+    }
+    #mermaid-output .cluster rect {
+      fill: #0d0d40 !important;
+      stroke: #3a3ab8 !important;
+    }
+    #mermaid-output .cluster-label span,
+    #mermaid-output .cluster-label text {
+      color: #c0c0ff !important;
+      fill: #c0c0ff !important;
     }
 
     /* scrollbars */
@@ -363,6 +373,7 @@ _HTML = r"""<!DOCTYPE html>
     // ── Mermaid init ──────────────────────────────────────────────────
     mermaid.initialize({
       startOnLoad: false,
+      suppressErrorRendering: true,
       theme: 'dark',
       darkMode: true,
       themeVariables: {
@@ -381,10 +392,16 @@ _HTML = r"""<!DOCTYPE html>
 
     // ── State ─────────────────────────────────────────────────────────
     let _lastReadme = '';
+    let _renderSeq = 0; // top-level so ids stay unique across renders
 
     // ── Helpers ───────────────────────────────────────────────────────
-    function show(id)  { document.getElementById(id).classList.remove('hidden'); }
-    function hide(id)  { document.getElementById(id).classList.add('hidden'); }
+    function show(id) { document.getElementById(id).classList.remove('hidden'); }
+    function hide(id) { document.getElementById(id).classList.add('hidden'); }
+
+    // Escape HTML (defined early so every later function can use it).
+    function escHtml(s) {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
 
     // Show/hide the API key row based on the selected provider.
     function toggleApiKeyInput() {
@@ -413,30 +430,29 @@ _HTML = r"""<!DOCTYPE html>
       document.getElementById('error-box').classList.add('hidden');
     }
 
-    // Build a developer-friendly README markdown string from the analysis response.
-    // When enhanced_summary is provided by the LLM, it IS the complete README section.
-    // Otherwise fall back to the deterministic template.
-    // Sections (deterministic): Overview · Architecture · Key Files & Responsibilities ·
-    //           Tech Stack & Integrations · Quickstart · Latest Merge Update
+    // ── README builder ────────────────────────────────────────────────
+    // Build a developer-friendly README markdown string from the analysis
+    // response.  When enhanced_summary is provided by the LLM, it IS the
+    // complete README section; otherwise fall back to the deterministic
+    // template.
     function buildReadmeSection(data) {
-      const L = [];  // accumulated lines
+      const L = []; // accumulated lines
 
-      // Helper: strip markdown bold/code markers for plain text display.
+      // Strip markdown bold/code markers for plain text display.
       function plainText(s) {
         return s.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').trim();
       }
 
       L.push('<!-- GITGAZER:START -->');
 
-      // ── When the LLM produced a full README section, use it directly ───
+      // ── LLM produced a full README section: use it directly ──────────
       const enhanced = (data.enhanced_summary || '').trim();
       if (enhanced) {
-        // Locate ## Overview and start from there, discarding any preamble.
+        // Start from ## Overview, discarding any preamble.
         const overviewIdx = enhanced.indexOf('## Overview');
         const content = overviewIdx >= 0 ? enhanced.slice(overviewIdx) : enhanced;
 
-        // Strip any accidental outer ```markdown wrapper the model may have
-        // emitted around the entire response (individual code fences are kept).
+        // Strip an accidental outer ```markdown wrapper around the response.
         const unwrapped = content.replace(
           /^```(?:markdown|text|plaintext)?\s*\n([\s\S]*?)\n```\s*$/i,
           (_, inner) => inner.trim()
@@ -448,9 +464,9 @@ _HTML = r"""<!DOCTYPE html>
         return L.join('\n');
       }
 
-      // ── Deterministic fallback ─────────────────────────────────────────
+      // ── Deterministic fallback ───────────────────────────────────────
 
-      // ── Overview ──────────────────────────────────────────────────────
+      // Overview
       L.push('## Overview', '');
       {
         const repoShortName = (data.repo_name || '').split('/').pop().toLowerCase();
@@ -480,11 +496,11 @@ _HTML = r"""<!DOCTYPE html>
         L.push('');
       }
 
-      // ── Architecture ──────────────────────────────────────────────────
+      // Architecture
       L.push('## Architecture', '');
       L.push('```mermaid', data.diagram, '```', '');
 
-      // ── Key Files & Responsibilities ──────────────────────────────────
+      // Key Files & Responsibilities
       L.push('## Key Files & Responsibilities', '');
       L.push('| File | Layer | What It Does |');
       L.push('|------|-------|--------------|');
@@ -508,22 +524,20 @@ _HTML = r"""<!DOCTYPE html>
           });
         } else {
           // Fallback: use module list.
-          (data.modules || []).filter(m => !/^tests?$/i.test(m)).slice(0, 8).forEach(m => {
-            L.push(`| \`${m}\` | Core / Domain | ${m} module |`);
-          });
+          (data.modules || [])
+            .filter(m => !/^tests?$/i.test(m))
+            .slice(0, 8)
+            .forEach(m => L.push(`| \`${m}\` | Core / Domain | ${m} module |`));
         }
       }
       L.push('');
 
-      // ── Tech Stack & Integrations ──────────────────────────────────────
+      // Tech Stack & Integrations
       L.push('## Tech Stack & Integrations', '');
       {
-        // Extract framework hints from the summary "Frameworks & tools:" line.
-        const fwLine = data.summary.split('\n')
-          .find(l => /frameworks/i.test(l)) || '';
+        const fwLine = data.summary.split('\n').find(l => /frameworks/i.test(l)) || '';
         const fwRaw = plainText(fwLine.replace(/^frameworks.*?:/i, '')).trim();
-        const eiLine = data.summary.split('\n')
-          .find(l => /external integrations/i.test(l)) || '';
+        const eiLine = data.summary.split('\n').find(l => /external integrations/i.test(l)) || '';
         const eiRaw = plainText(eiLine.replace(/^external integrations.*?:/i, '')).trim();
 
         // Merge both sources, deduplicate on first word.
@@ -546,7 +560,7 @@ _HTML = r"""<!DOCTYPE html>
       }
       L.push('');
 
-      // ── Quickstart ────────────────────────────────────────────────────
+      // Quickstart
       L.push('## Quickstart', '');
       {
         const eps = (data.entry_points || []).slice(0, 2);
@@ -561,7 +575,7 @@ _HTML = r"""<!DOCTYPE html>
       }
       L.push('');
 
-      // ── Latest Merge Update ───────────────────────────────────────────
+      // Latest Merge Update
       L.push('## Latest Merge Update', '');
       {
         const cf = data.changed_files || [];
@@ -580,7 +594,7 @@ _HTML = r"""<!DOCTYPE html>
       return L.join('\n');
     }
 
-    // Language bar chart
+    // ── Language bar chart ────────────────────────────────────────────
     function renderLangs(langs) {
       const container = document.getElementById('langs-bars');
       container.innerHTML = '';
@@ -591,7 +605,7 @@ _HTML = r"""<!DOCTYPE html>
         const row = document.createElement('div');
         row.innerHTML = `
           <div class="flex justify-between text-xs mb-1">
-            <span class="text-ghost-300">${lang}</span>
+            <span class="text-ghost-300">${escHtml(lang)}</span>
             <span class="text-ghost-500">${count} files</span>
           </div>
           <div class="h-1 bg-ghost-800 rounded overflow-hidden">
@@ -603,13 +617,206 @@ _HTML = r"""<!DOCTYPE html>
       });
     }
 
+    // ── Mermaid sanitising ────────────────────────────────────────────
+    // Normalises LLM-generated diagrams before they reach the renderer:
+    //   1. Splits semicolon-concatenated tokens onto separate lines (only
+    //      OUTSIDE double quotes); stray `end` tokens left over from a
+    //      class/classDef/style line are dropped.
+    //   2. Expands `class a,b,c Name` into one `class` line per node.
+    //   3. Strips trailing semicolons.
+    //   4. Forces classDef/style fills into the dark palette (known layer
+    //      names get the canonical colours; any light fill is darkened).
+    //   5. Removes `class X Y` lines where Y is not a declared classDef.
+    //   6. With { stripStyling: true }, drops ALL class/classDef/style lines.
+
+    // Split `s` on `sep`, ignoring separators inside double quotes.
+    function splitOutsideQuotes(s, sep = ';') {
+      const parts = [];
+      let buf = '';
+      let inQuote = false;
+      for (const ch of s) {
+        if (ch === '"') inQuote = !inQuote;
+        if (ch === sep && !inQuote) {
+          parts.push(buf);
+          buf = '';
+        } else {
+          buf += ch;
+        }
+      }
+      parts.push(buf);
+      return parts;
+    }
+
+    // True when a #rgb / #rrggbb colour is perceptually light.
+    function isLightColor(hex) {
+      let h = hex.replace('#', '');
+      if (h.length === 3) h = h.split('').map(c => c + c).join('');
+      if (h.length !== 6) return false;
+      const [r, g, b] = [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16));
+      return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.55;
+    }
+
+    function sanitizeMermaid(src, { stripStyling = false } = {}) {
+      if (!src || !src.trim()) return src;
+
+      const P = {
+        entry:       'fill:#3730a3,stroke:#818cf8,color:#f8fafc',
+        core:        'fill:#0e4d6e,stroke:#38bdf8,color:#f8fafc',
+        ai:          'fill:#5b21b6,stroke:#a78bfa,color:#f8fafc',
+        integration: 'fill:#92400e,stroke:#fbbf24,color:#f8fafc',
+        data:        'fill:#064e3b,stroke:#34d399,color:#f8fafc',
+        other:       'fill:#1e293b,stroke:#94a3b8,color:#f8fafc',
+        changed:     'fill:#f90,stroke:#c60,color:#000',
+      };
+      const DARK_PALETTE = {
+        entrylayer: P.entry,
+        corelayer: P.core,
+        ailayer: P.ai,
+        integrationlayer: P.integration,
+        datalayer: P.data,
+        otherlayer: P.other,
+        ...P,
+      };
+      const FALLBACK_DARK = P.other;
+      const LIGHT_NAMES =
+        /^(white|yellow|pink|lightyellow|lightblue|lightgreen|lightgrey|lightgray|beige|ivory)$/i;
+
+      // Force any light-filled style into the dark palette.
+      const darken = styleStr => {
+        const fill = /fill\s*:\s*(#[0-9a-fA-F]{3,6}|[a-z]+)/i.exec(styleStr);
+        const fillVal = fill ? fill[1] : null;
+        const light =
+          !fillVal ||
+          LIGHT_NAMES.test(fillVal) ||
+          (fillVal.startsWith('#') && isLightColor(fillVal));
+        return light ? FALLBACK_DARK : styleStr;
+      };
+
+      // Pass 1: split on ';' only OUTSIDE quotes.
+      const pass1 = [];
+      for (const rawLine of src.split('\n')) {
+        const indent = rawLine.match(/^(\s*)/)[1];
+        const stripped = rawLine.trim();
+        const parts = splitOutsideQuotes(stripped).map(p => p.trim()).filter(Boolean);
+        if (parts.length <= 1) {
+          pass1.push(rawLine.replace(/;\s*$/, ''));
+          continue;
+        }
+        const isStyling = /^(class|classdef|style)\s/.test(stripped.toLowerCase());
+        for (const p of parts) {
+          if (p === 'end' && isStyling) continue;
+          pass1.push(indent + p);
+        }
+      }
+
+      // Pass 2: expand class lists, recolour classDef / style.
+      const pass2 = [];
+      const CLASS_STMT_RE = /^class\s+([A-Za-z0-9_,]+)\s+([A-Za-z0-9_]+)\s*$/;
+      const CLASSDEF_RE = /^(classDef\s+)(\S+)(\s+)(.*)$/i;
+      const STYLE_RE = /^(style\s+)(\S+)(\s+)(.*)$/i;
+      for (const rawLine of pass1) {
+        const indent = rawLine.match(/^(\s*)/)[1];
+        const s = rawLine.trim().replace(/;$/, '');
+        const lower = s.toLowerCase();
+
+        if (stripStyling && /^(classdef|class|style)\s/.test(lower)) continue;
+
+        if (lower.startsWith('classdef ')) {
+          const m = CLASSDEF_RE.exec(s);
+          if (m) {
+            const known = DARK_PALETTE[m[2].toLowerCase()];
+            pass2.push(`${indent}${m[1]}${m[2]}${m[3]}${known || darken(m[4])}`);
+          } else {
+            pass2.push(indent + s);
+          }
+          continue;
+        }
+        if (lower.startsWith('style ')) {
+          const m = STYLE_RE.exec(s);
+          pass2.push(m ? `${indent}${m[1]}${m[2]}${m[3]}${darken(m[4])}` : indent + s);
+          continue;
+        }
+        if (lower.startsWith('class ')) {
+          const cm = CLASS_STMT_RE.exec(s);
+          if (cm && cm[1].includes(',')) {
+            cm[1].split(',').map(x => x.trim()).filter(Boolean)
+              .forEach(n => pass2.push(`${indent}class ${n} ${cm[2]}`));
+          } else {
+            pass2.push(indent + s);
+          }
+          continue;
+        }
+        pass2.push(rawLine);
+      }
+
+      // Pass 3/4: drop class assignments to undeclared classes.
+      const declared = new Set(['changed']);
+      for (const l of pass2) {
+        const m = /^\s*classDef\s+(\S+)/i.exec(l);
+        if (m) declared.add(m[1]);
+      }
+      return pass2
+        .filter(l => {
+          const m = /^\s*class\s+\S+\s+(\S+)\s*$/i.exec(l);
+          return !(m && !declared.has(m[1]));
+        })
+        .join('\n');
+    }
+
     // ── Render Mermaid ────────────────────────────────────────────────
+    // Deterministic safe fallback shown when every other attempt fails.
+    const FALLBACK_DIAGRAM = `flowchart LR
+    Entry["Entry / UI"]
+    Core["Core Logic"]
+    AI["AI / LLM Layer"]
+    Integrations["Integrations"]
+    Entry --> Core
+    Core --> AI
+    Core --> Integrations
+    classDef entryLayer fill:#3730a3,stroke:#818cf8,color:#f8fafc
+    classDef coreLayer fill:#0e4d6e,stroke:#38bdf8,color:#f8fafc
+    classDef aiLayer fill:#5b21b6,stroke:#a78bfa,color:#f8fafc
+    classDef integrationLayer fill:#92400e,stroke:#fbbf24,color:#f8fafc
+    class Entry entryLayer
+    class Core coreLayer
+    class AI aiLayer
+    class Integrations integrationLayer`;
+
+    // Try to render `src`; returns the SVG string, or null on any failure.
+    async function tryRender(src) {
+      const id = 'gg-diagram-' + (++_renderSeq); // unique id every attempt
+      try {
+        await mermaid.parse(src);
+        const { svg } = await mermaid.render(id, src);
+        return svg;
+      } catch (err) {
+        console.warn('Mermaid render failed:', err && err.message);
+        return null;
+      } finally {
+        // Remove any leftover temp/error nodes Mermaid dropped into <body>.
+        document.getElementById(id)?.remove();
+        document.getElementById('d' + id)?.remove();
+      }
+    }
+
     async function renderMermaid(diagramSrc) {
       const container = document.getElementById('mermaid-output');
       container.innerHTML = '';
 
-      const { svg } = await mermaid.render('gitgazer-diagram', diagramSrc);
-      container.innerHTML = svg;
+      // Tier 1: the diagram as given.
+      let svg = await tryRender(diagramSrc);
+      // Tier 2: same diagram with all styling removed.
+      if (!svg) svg = await tryRender(sanitizeMermaid(diagramSrc, { stripStyling: true }));
+      // Tier 3: generic stub.
+      if (!svg) svg = await tryRender(FALLBACK_DIAGRAM);
+
+      if (svg) {
+        container.innerHTML = svg;
+      } else {
+        container.innerHTML =
+          '<p class="text-ghost-500 text-xs p-4">Diagram could not be rendered.</p>';
+      }
+
       show('diagram-container');
       hide('empty-state');
     }
@@ -626,8 +833,8 @@ _HTML = r"""<!DOCTYPE html>
       setLoading(true);
 
       // Hide previous results
-      ['summary-section','modules-section','langs-section',
-       'eps-section','readme-section'].forEach(hide);
+      ['summary-section', 'modules-section', 'langs-section',
+       'eps-section', 'readme-section'].forEach(hide);
       hide('diagram-container');
       hide('ai-badge');
       show('empty-state');
@@ -657,28 +864,28 @@ _HTML = r"""<!DOCTYPE html>
 
         // --- Summary ---
         document.getElementById('repo-label').textContent = data.repo_name;
-        // Prefer LLM-enhanced summary when available; extract the Overview prose.
-        // For deterministic fallback, strip markdown markers for readability.
+
+        // Prefer the LLM-enhanced Overview prose; otherwise strip markdown
+        // markers from the deterministic summary for readability.
         let displaySummary = '';
         const enhancedTrim = (data.enhanced_summary || '').trim();
         if (enhancedTrim) {
-          // Extract the ## Overview section: everything between ## Overview and
-          // the next ## heading (or end of string).
           const overviewMatch = enhancedTrim.match(
             /## Overview\s*\n([\s\S]*?)(?=\n## |\n```mermaid|$)/
           );
           if (overviewMatch) {
-            // Clean up the extracted prose: remove stray markdown artifacts.
             displaySummary = overviewMatch[1]
-              .replace(/```[\s\S]*?```/g, '')     // strip inner code fences
-              .replace(/^\s*[-*]\s+/gm, '')        // strip bullet markers
-              .replace(/\*\*([^*]+)\*\*/g, '$1')   // unbold
-              .replace(/`([^`]+)`/g, '$1')          // un-code-span
-              .replace(/\n{3,}/g, '\n\n')           // collapse excess blank lines
+              .replace(/```[\s\S]*?```/g, '')    // strip inner code fences
+              .replace(/^\s*[-*]\s+/gm, '')      // strip bullet markers
+              .replace(/\*\*([^*]+)\*\*/g, '$1') // unbold
+              .replace(/`([^`]+)`/g, '$1')       // un-code-span
+              .replace(/\n{3,}/g, '\n\n')        // collapse blank lines
               .trim();
           } else {
-            // Fallback: use the first 400 chars of the enhanced summary.
-            displaySummary = enhancedTrim.replace(/^## \w.*$/gm, '').trim().slice(0, 400);
+            displaySummary = enhancedTrim
+              .replace(/^## \w.*$/gm, '')
+              .trim()
+              .slice(0, 400);
           }
         } else {
           displaySummary = (data.summary || '')
@@ -688,9 +895,7 @@ _HTML = r"""<!DOCTYPE html>
             .trim();
         }
         document.getElementById('summary-text').textContent = displaySummary;
-        if (enhancedTrim) {
-          show('ai-badge');
-        }
+        if (enhancedTrim) show('ai-badge');
         show('summary-section');
 
         // --- Modules ---
@@ -723,19 +928,15 @@ _HTML = r"""<!DOCTYPE html>
         show('readme-section');
 
         // --- Diagram ---
-        // If the LLM produced a full README section, extract the Mermaid diagram
-        // from the ## System Architecture section. Fall back to the deterministic
-        // diagram when extraction fails or the extracted diagram is invalid.
+        // Use the LLM's Mermaid block when it is a valid flowchart (after
+        // sanitising); otherwise fall back to the deterministic diagram.
         let diagramSrc = data.diagram;
         if (enhancedTrim) {
-          // Try to extract a mermaid fence from anywhere in the LLM response.
           const mermaidMatch = enhancedTrim.match(/```mermaid\s*([\s\S]*?)```/);
           if (mermaidMatch) {
             const llmDiagram = mermaidMatch[1].trim();
-            // Accept the LLM diagram only when it starts with a valid flowchart
-            // directive; otherwise the deterministic diagram is safer.
             if (llmDiagram && /^flowchart\s+\w+/i.test(llmDiagram)) {
-              diagramSrc = llmDiagram;
+              diagramSrc = sanitizeMermaid(llmDiagram);
             }
           }
         }
@@ -761,11 +962,6 @@ _HTML = r"""<!DOCTYPE html>
           btn.classList.remove('copy-flash');
         }, 1500);
       });
-    }
-
-    // ── Escape HTML ───────────────────────────────────────────────────
-    function escHtml(s) {
-      return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     }
 
     // ── Enter key on input ────────────────────────────────────────────
