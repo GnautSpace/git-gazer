@@ -1,0 +1,19 @@
+{
+  "hooks": [
+    {
+      "name": "lint-and-format-on-py-save",
+      "description": "Run ruff check and black --check on any saved Python file. Warn but do not block on failure.",
+      "event": "file_save",
+      "filters": {
+        "file_patterns": ["**/*.py"]
+      },
+      "action": {
+        "type": "command",
+        "command": "python -m ruff check gitgazer/ tests/ && python -m black --check gitgazer/ tests/",
+        "working_directory": "${workspaceRoot}",
+        "timeout_seconds": 30,
+        "on_failure": "warn"
+      }
+    }
+  ]
+}

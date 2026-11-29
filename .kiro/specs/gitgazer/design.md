@@ -43,9 +43,10 @@ class RepoAnalysis:
     root: Path
     entry_points: list[Path]
     modules: list[str]
-    changed_files: list[str]   # from git diff on latest merge
-    summary: str               # ≤ 300-word prose
-    diagram: str               # validated Mermaid source
+    changed_files: list[str]  # from git diff on latest merge
+    summary: str  # ≤ 300-word prose
+    diagram: str  # validated Mermaid source
+
 
 @dataclass
 class PatchResult:
@@ -145,8 +146,10 @@ Covered by parametrised unit tests for all four combinations of skip-ci tag pres
 ```python
 app = typer.Typer(name="gitgazer", help="Analyse a Git repository and update its README.")
 
+
 @app.command()
 def scan(repo_path: Path, yes: bool = typer.Option(False, "--yes", "-y")): ...
+
 
 @app.command()
 def serve(port: int = typer.Option(8000), reload: bool = typer.Option(False)): ...
@@ -155,7 +158,10 @@ def serve(port: int = typer.Option(8000), reload: bool = typer.Option(False)): .
 The `serve` command starts Uvicorn programmatically:
 ```python
 import uvicorn
-uvicorn.run("gitgazer.server.app:create_app", factory=True, host="127.0.0.1", port=port, reload=reload)
+
+uvicorn.run(
+    "gitgazer.server.app:create_app", factory=True, host="127.0.0.1", port=port, reload=reload
+)
 ```
 
 ---

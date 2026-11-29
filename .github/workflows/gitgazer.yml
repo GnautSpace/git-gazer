@@ -4,6 +4,11 @@ name: GitGazer README Update
   push:
     branches:
       - main
+  pull_request:
+    types:
+      - closed
+    branches:
+      - main
 
 # Prevent concurrent runs from stomping on each other.
 concurrency:
@@ -15,10 +20,13 @@ jobs:
     name: Scan repo and update README diagram
     runs-on: ubuntu-latest
 
-    # Skip commits made by bots or tagged [skip ci] at the job level.
-    # The commit-message check is also enforced in Python (ci_guard.should_skip),
-    # but this workflow-level guard avoids even checking out the repo.
+    # Run on direct pushes to main OR merged PRs into main.
+    # In both cases skip commits made by bots or tagged [skip ci].
     if: |
+      (
+        github.event_name == 'push' ||
+        (github.event_name == 'pull_request' && github.event.pull_request.merged == true)
+      ) &&
       !contains(github.event.head_commit.message, '[skip ci]') &&
       !contains(github.event.head_commit.message, '[SKIP CI]') &&
       !endsWith(github.actor, '[bot]')
